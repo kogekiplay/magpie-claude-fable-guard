@@ -367,13 +367,15 @@ scenario("a failed provider rename or a last-moment GUI conflict rolls back the 
           assert.deepEqual(union.managed, { old: item, added: item });
           assert.deepEqual(union.pending.previous, previous);
           assert.deepEqual(union.pending.next, next);
+          const staged = readdirSync(directory).find((path) => path.startsWith("providers.json.tmp-"));
+          assert.equal(union.pending.beforeVersion, fileFingerprint(providers));
+          assert.equal(union.pending.afterVersion, fileFingerprint(join(directory, staged)));
           assert.deepEqual(readJsonFile(providers), doc);
           if (conflict) {
             writeJsonAtomic(providers, { ...doc, label: "manual" });
             return false;
           }
           // Simulate a failed rename by removing the staged file.
-          const staged = readdirSync(directory).find((path) => path.startsWith("providers.json.tmp-"));
           rmSync(join(directory, staged));
           return true;
         },
@@ -397,13 +399,14 @@ scenario("restart resolves interrupted restores on either side of the provider r
       await sync();
       const previous = readState(state);
       const next = { provider: "claude", managed: {}, yielded: [] };
-      const pending = { beforeVersion: fileFingerprint(providers), previous, next };
+      const temp = providers + ".new";
+      writeJsonAtomic(temp, { providers: [{ id: "claude" }] });
+      const pending = {
+        beforeVersion: fileFingerprint(providers), afterVersion: fileFingerprint(temp), previous, next,
+      };
       writeState(state, { ...previous, pending });
-      if (published) {
-        const temp = providers + ".new";
-        writeJsonAtomic(temp, { providers: [{ id: "claude" }] });
-        renameSync(temp, providers);
-      }
+      if (published) renameSync(temp, providers);
+      else rmSync(temp);
       const result = await sync({ forceRestore: true });
       assert.equal(result.summary.restored, published ? 0 : 1);
       assert.equal(existsSync(state), false);
@@ -448,4 +451,100 @@ scenario("a GUI write during planning wins the final fingerprint check and is me
     assert.equal(existsSync(state), false);
     assert.equal((await sync()).summary.adopted, 1);
     assert.equal(readJsonFile(providers).providers[0].userSetting, "gui");
+  });
+
+scenario("an unrelated GUI save after an interrupted restore retains the old restriction for cleanup",
+  async ({ providers, state, sync }) => {
+    for (const legacy of [false, true]) {
+      await sync();
+      const previous = readState(state);
+      const next = { provider: "claude", managed: {}, yielded: [] };
+      const pending = { beforeVersion: fileFingerprint(providers), previous, next };
+      if (!legacy) pending.afterVersion = "staged-inode";
+      writeState(state, { ...previous, pending });
+      const edited = { ...readJsonFile(providers), strategy: "ceiling" };
+      writeJsonAtomic(providers, edited);
+      assert.notEqual(fileFingerprint(providers), pending.beforeVersion);
+      const result = await sync({ forceRestore: true });
+      assert.equal(result.summary.restored, 1);
+      assert.deepEqual(readJsonFile(providers), { providers: [{ id: "claude" }], strategy: "ceiling" });
+      assert.equal(existsSync(state), false);
+    }
+  });
+
+scenario("an ambiguous journal recovers each matching selection and only non-conflicting yielded keys",
+  async ({ providers, state, sync }) => {
+    const old = { written: ["opus", "sonnet"], seen: ["opus", "sonnet", "fable"], updatedAt: "old" };
+    const updated = { written: ["opus"], seen: ["opus", "fable"], updatedAt: "updated" };
+    const previous = {
+      provider: "claude", managed: { kept: old, switched: old, manual: old, same: old },
+      yielded: ["old-exempt", "added"],
+    };
+    const next = {
+      provider: "claude",
+      managed: { switched: updated, added: updated, same: { ...old, updatedAt: "new" } },
+      yielded: ["new-exempt", "kept", "old-exempt"],
+    };
+    const pending = { previous, next, beforeVersion: "before", afterVersion: "after" };
+    writeState(state, { ...previous, pending });
+    const doc = { providers: [{ id: "claude", accountModels: {
+      kept: ["sonnet", "opus"], switched: ["opus"], added: ["opus"],
+      same: ["sonnet", "opus"], manual: ["custom"],
+    } }] };
+    writeJsonAtomic(providers, doc);
+    const version = fileFingerprint(providers);
+    await sync({ fetcher: async () => ({ ...snapshot, accounts: [] }) });
+    assert.equal(fileFingerprint(providers), version);
+    assert.deepEqual(readState(state), {
+      provider: "claude", managed: { kept: old, switched: updated, added: updated, same: old },
+      yielded: ["old-exempt", "new-exempt"],
+    });
+    assert.equal((await sync({ forceRestore: true })).summary.restored, 4);
+    assert.deepEqual(readJsonFile(providers).providers[0].accountModels, { manual: ["custom"] });
+  });
+
+scenario("an active fingerprint gate protects a stale lock and only a dead or expired gate is reclaimed",
+  async ({ directory, providers, state, sync }) => {
+    const lock = state + ".lock";
+    const expired = { pid: process.pid, createdAt: Date.now() - 65000 };
+    for (const staleOwner of [expired, { pid: 2147483647, createdAt: Date.now() }]) {
+      writeJsonAtomic(lock, expired);
+      const lockVersion = fileFingerprint(lock);
+      const gate = lock + ".reclaim-" + lockVersion.replace(/[^a-zA-Z0-9_-]/g, "_");
+      writeJsonAtomic(gate, { pid: process.pid, createdAt: Date.now() });
+      const gateVersion = fileFingerprint(gate);
+      const before = fileFingerprint(providers);
+      assert.deepEqual(await sync(), { status: "retry" });
+      assert.equal(fileFingerprint(lock), lockVersion);
+      assert.equal(fileFingerprint(gate), gateVersion);
+      assert.equal(fileFingerprint(providers), before);
+      writeJsonAtomic(gate, staleOwner);
+      const result = await sync();
+      assert.equal(result.summary.managed, 1);
+      assert.equal(existsSync(lock), false);
+      assert.equal(existsSync(gate), false);
+      assert.equal(readdirSync(directory).some((file) => file.includes(".tmp-")), false);
+    }
+  });
+
+scenario("JSON decimals, exponents, overflow, negative zero and numeric strings round-trip exactly",
+  async ({ providers, sync }) => {
+    const tokens = [
+      "-0", "0.00", "-0.00000000000000000000000000001230", "1.2300", "1.2E+009",
+      "1e999", "-1e999", "5.01e-999", "9007199254740993.31234567890123456789",
+      "1.7976931348623157e+308", "0", "17", "-99", "1e-7",
+    ];
+    const text = 'quoted "1e999" \\ -0 and 99.000';
+    const raw = '{"providers":[],"values":[' + tokens.join(",") + '],"strings":'
+      + JSON.stringify([...tokens, text]) + ',"-0":"1.23E+7"}';
+    writeFileSync(providers, raw);
+    for (const forceRestore of [false, true]) {
+      assert.equal((await sync({ forceRestore })).changed, true);
+      const result = readFileSync(providers, "utf8");
+      const values = result.match(/"values":\s*\[([^\]]*)\]/)[1];
+      assert.deepEqual(values.split(",").map((token) => token.trim()), tokens);
+      const parsed = JSON.parse(result);
+      assert.deepEqual(parsed.strings, [...tokens, text]);
+      assert.equal(parsed["-0"], "1.23E+7");
+    }
   });
