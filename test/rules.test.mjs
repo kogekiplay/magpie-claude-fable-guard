@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   DEFAULT_OPTIONS, compilePattern, hasMatchingWindow, isGuardedModel, normalizeOptions,
   planReconcile, shouldExcludeAccount,
 } from "../lib/rules.mjs";
 
+const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const pro = { provider: "claude", user: " Alice ", plan: "Pro" };
 const max = { provider: "claude", user: "Bob", plan: "Max" };
 const models = ["claude/opus", "claude/fable-1", "sonnet", "opus", "other/small", "", null];
@@ -19,8 +20,18 @@ function again({ providersDoc, state }, changes = {}) {
   return planReconcile({ ...initial, providersDoc, state, ...changes });
 }
 
+test("the packaged request hook satisfies Magpie GatewayOnly and ships the CLI", () => {
+  assert.equal(manifest.magpie.hooks, "./claude-fable-guard.hooks.mjs");
+  assert.ok(manifest.files.includes(manifest.magpie.hooks.slice(2)));
+  assert.ok(manifest.files.includes("plugin.mjs"));
+  assert.equal("main" in manifest, false);
+  assert.equal("exports" in manifest, false);
+  assert.equal("agent" in manifest.magpie, false);
+  const root = readdirSync(new URL("../", import.meta.url));
+  assert.deepEqual(root.filter((name) => name.startsWith("index.")), []);
+});
+
 test("package defaults match normalized options, including interval bounds and empty lists", () => {
-  const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   assert.deepEqual(manifest.magpie.options, DEFAULT_OPTIONS);
   assert.deepEqual(normalizeOptions(null), DEFAULT_OPTIONS);
   assert.deepEqual(normalizeOptions({ pollIntervalMs: NaN, modelPatterns: 12 }), DEFAULT_OPTIONS);
@@ -192,10 +203,12 @@ test("both guides cover GitHub installation, routing composition and offline lif
   for (const path of ["README.md", "README.zh-CN.md"]) {
     const guide = readFileSync(new URL("../" + path, import.meta.url), "utf8");
     for (const phrase of [
-      "magpie plugin add github:kogekiplay/magpie-claude-fable-guard",
+      "magpie plugin add 'github:kogekiplay/magpie-claude-fable-guard#v" + manifest.version + "'",
+      "onSignIn", "Options",
       "reserve", "ceiling", "moejs", "onAccount", "Bun", "magpie plugin off",
       "magpie plugin rm", "plugin.mjs restore", "60",
     ]) assert.ok(guide.includes(phrase), path + " should cover " + phrase);
+    assert.match(guide, /Middleware \/ Request hook|中间件 \/ 请求 Hook/);
     assert.match(guide, /on exit|退出时/);
     assert.match(guide, /offline|离线/);
   }

@@ -1,18 +1,18 @@
 {
   "name": "magpie-claude-fable-guard",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Keep selected Claude plans and accounts off Fable models in Magpie.",
   "type": "module",
-  "main": "./plugin.mjs",
   "license": "MIT",
   "repository": "git+https://github.com/kogekiplay/magpie-claude-fable-guard.git",
   "keywords": ["magpie-plugin", "claude", "fable", "routing"],
-  "files": ["plugin.mjs", "lib/", "README.md", "README.zh-CN.md", "LICENSE"],
+  "files": ["claude-fable-guard.hooks.mjs", "plugin.mjs", "lib/", "README.md", "README.zh-CN.md", "LICENSE"],
   "scripts": {
     "test": "node --test test/*.test.mjs"
   },
   "magpie": {
     "name": "Claude Fable Guard",
+    "hooks": "./claude-fable-guard.hooks.mjs",
     "summary": {
       "en": "Automatically keep Claude Pro accounts (or custom plans/accounts) from receiving Fable models while keeping Max/Team on all models and auto-syncing new models.",
       "zh": "自动排除 Claude Pro 账号（或自定义套餐/账号）路由到 Fable 模型，Max/Team 照常使用全部模型，新模型上线自动同步。"

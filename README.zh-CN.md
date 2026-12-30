@@ -2,16 +2,18 @@
 
 [English](README.md)
 
-让 Magpie 自动对 Claude Pro 账号排除 Fable 模型。默认情况下，Max 和 Team 账号继续沿用原有路由。插件在下次轮询时同步新模型和新账号，Magpie 继续按现有路由策略选择符合条件的账号。
+让 Magpie 自动对 Claude Pro 账号排除 Fable 模型。默认情况下，Max 和 Team 账号继续沿用原有路由。Magpie 继续按现有路由策略选择符合条件的账号。
+
+从 **v0.1.1** 起，插件以 Magpie 网关请求 Hook 的形式在 Bun 宿主中运行。在**插件**页的**中间件 / 请求 Hook** 分类下可以找到 **Claude Fable Guard**。请求钩子保留原始请求体并立即返回，同步工作在后台进行。
 
 插件可以和 Magpie 的 `reserve`、`ceiling` 路由策略一起使用。它先为各账号限定可用模型，Magpie 再按策略选择符合条件的账号。`moejs` 中间件的 `onAccount` 钩子只提供不透明的账号引用，缺少用户名和套餐字段。Bun 插件从本机额度接口读取这些字段，维护 Magpie 原生的账号模型列表。
 
 ## 安装
 
-适用于 POSIX 系统。Magpie 需要支持 Bun 插件宿主、按账号设置模型列表及本机额度和模型接口。插件运行时零外部依赖。从 GitHub 安装时执行以下命令。
+适用于 POSIX 系统。Magpie 需要支持 Bun 请求 Hook、按账号设置模型列表及本机额度和模型接口。插件运行时零外部依赖。通过 GitHub 轻量标签 `v0.1.1` 安装时执行以下命令。
 
 ```sh
-magpie plugin add github:kogekiplay/magpie-claude-fable-guard
+magpie plugin add 'github:kogekiplay/magpie-claude-fable-guard#v0.1.1'
 magpie plugin list
 ```
 
@@ -23,9 +25,15 @@ magpie plugin on "$PWD"
 magpie plugin list
 ```
 
-插件启动后立即同步一次，默认每 15 秒轮询。它从 `GET /v1/magpie/quotas?kept=1` 读取缓存额度，从 `GET /v1/models` 读取当前可用模型。网关地址取自宿主传入的 `MAGPIE_ADDR`，默认值为 `127.0.0.1:3425`。HTTP 请求仅发往本机回环地址，每个请求限时 3 秒，每个响应上限为 4 MiB。两个接口都需要允许本机客户端读取。
+Magpie 加载 Hook 时，如果已设置 `MAGPIE_ADDR` 且配置目录中存在 `plugins.json`，插件会立即同步一次，之后默认每 15 秒轮询。插件优先使用包含 `plugins.json` 的宿主工作目录，否则使用 `$XDG_CONFIG_HOME/magpie` 或 `~/.config/magpie`。
+
+每次收到 Magpie 的 `onSignIn` 通知，插件都会立即触发后台同步。当前 Magpie 会在账号需要重新登录或登录即将到期时发出通知。未触发通知的登录、账号刷新以及新模型会在下一次轮询时同步。
+
+插件从 `GET /v1/magpie/quotas?kept=1` 读取缓存额度，从 `GET /v1/models` 读取当前可用模型。网关地址取自宿主传入的 `MAGPIE_ADDR`，默认值为 `127.0.0.1:3425`。HTTP 请求仅发往本机回环地址，每个请求限时 3 秒，每个响应上限为 4 MiB。两个接口都需要允许本机客户端读取。
 
 ## 选项
+
+在 Magpie 的**插件**页启用 **Claude Fable Guard** 后，点击旁边的**选项（Options）** 按钮即可编辑和保存 JSON 配置。插件每次同步都会读取已保存的选项。
 
 下面的本地安装示例限制 Pro 套餐和一个额外账号，并为指定的 Pro 账号设置例外。通过 GitHub 安装时，将 Magpie 命令中的 `"$PWD"` 替换为 `magpie plugin list` 显示的插件名。
 

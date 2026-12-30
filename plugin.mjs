@@ -7,15 +7,21 @@ const entryPath = fileURLToPath(import.meta.url);
 const pluginDir = dirname(entryPath);
 
 export default function ClaudeFableGuard(input = {}, initialOptions = {}) {
-  const directory = input?.directory || process.cwd();
-  const config = { directory, pluginDir, initialOptions, addr: process.env.MAGPIE_ADDR };
+  startGuard({ directory: input?.directory || process.cwd(), initialOptions });
+  return {};
+}
+
+export function startGuard({ directory, initialOptions = {}, addr = process.env.MAGPIE_ADDR }) {
+  const config = { directory, pluginDir, initialOptions, addr };
   let inFlight = false;
+  let rerun = false;
+  let stopped = false;
   let interval;
   let intervalMs;
   let reported = false;
 
   function schedule(ms) {
-    if (ms === intervalMs) return;
+    if (stopped || ms === intervalMs) return;
     if (interval) clearInterval(interval);
     intervalMs = ms;
     interval = setInterval(tick, ms);
@@ -23,7 +29,7 @@ export default function ClaudeFableGuard(input = {}, initialOptions = {}) {
   }
 
   async function tick() {
-    if (inFlight) return;
+    if (stopped || inFlight) return;
     inFlight = true;
     try {
       const result = await reconcileOnce(config);
@@ -38,20 +44,36 @@ export default function ClaudeFableGuard(input = {}, initialOptions = {}) {
       reported = true;
     } finally {
       inFlight = false;
+      if (rerun) {
+        rerun = false;
+        void tick();
+      }
     }
   }
 
-  schedule(normalizeOptions(initialOptions).pollIntervalMs);
-  void tick();
-  process.once("exit", () => {
+  // A sign-in can arrive after the current poll read the old account list.
+  // Keep one follow-up for these events, but skip overlapping timer ticks.
+  function trigger() {
+    if (inFlight) rerun = true;
+    else void tick();
+  }
+
+  function stop() {
+    if (stopped) return;
+    stopped = true;
     clearInterval(interval);
+    process.removeListener("exit", stop);
     try {
       restoreIfDisabled(config);
     } catch {
       console.error("Claude Fable Guard could not restore the local model lists.");
     }
-  });
-  return {};
+  }
+
+  schedule(normalizeOptions(initialOptions).pollIntervalMs);
+  void tick();
+  process.once("exit", stop);
+  return { trigger, stop };
 }
 
 function cliOptions(args) {

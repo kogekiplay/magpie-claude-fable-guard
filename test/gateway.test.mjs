@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -44,10 +44,137 @@ function localGateway(run) {
   return serve((request, response) => {
     gateway.requests.push(request.url);
     const data = request.url === quotasPath ? gateway.accounts : gateway.models;
-    response.end(JSON.stringify({ object: "list", data }));
+    const reply = () => response.end(JSON.stringify({ object: "list", data }));
+    if (gateway.hold) gateway.hold.push(reply);
+    else reply();
   }, (addr) => run({ directory, addr, gateway, register, registry, providers, state }))
     .finally(() => rmSync(directory, { recursive: true, force: true }));
 }
+
+async function waitFor(check) {
+  for (let i = 0; i < 100 && !check(); i++) await delay(10);
+  assert.ok(check(), "background reconciliation timed out");
+}
+
+async function withHooks(directory, addr, run) {
+  const cwd = process.cwd();
+  const oldAddress = process.env.MAGPIE_ADDR;
+  const oldConfig = process.env.XDG_CONFIG_HOME;
+  const oldListeners = process.listeners("exit");
+  const exits = () => process.listeners("exit").filter((listener) => !oldListeners.includes(listener));
+  try {
+    process.chdir(directory);
+    process.env.XDG_CONFIG_HOME = directory;
+    if (addr) process.env.MAGPIE_ADDR = addr;
+    else delete process.env.MAGPIE_ADDR;
+    // Bun can reuse a module across URL queries. Give each host its own entry file.
+    const entry = join(directory, "claude-fable-guard.hooks.mjs");
+    copyFileSync(join(pluginDir, "claude-fable-guard.hooks.mjs"), entry);
+    symlinkSync(join(pluginDir, "plugin.mjs"), join(directory, "plugin.mjs"));
+    await run(await import(pathToFileURL(entry).href), exits);
+  } finally {
+    for (const stop of exits()) stop();
+    process.chdir(cwd);
+    if (oldAddress === undefined) delete process.env.MAGPIE_ADDR;
+    else process.env.MAGPIE_ADDR = oldAddress;
+    if (oldConfig === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = oldConfig;
+  }
+}
+
+test("import without MAGPIE_ADDR is idle and config resolution follows cwd, XDG, home", () =>
+  localGateway(({ directory, gateway, registry }) =>
+    withHooks(directory, undefined, async ({ resolveConfigDirectory }, exits) => {
+      assert.equal(resolveConfigDirectory(), directory);
+      assert.equal(exits().length, 0);
+      assert.deepEqual(gateway.requests, []);
+      rmSync(registry);
+      assert.equal(resolveConfigDirectory(), join(directory, "magpie"));
+      delete process.env.XDG_CONFIG_HOME;
+      assert.equal(resolveConfigDirectory(), join(homedir(), ".config", "magpie"));
+    })));
+
+test("missing registry prevents auto-start, first request starts once with initial options", () =>
+  localGateway(async ({ directory, addr, registry, register, gateway, state, providers }) => {
+    rmSync(registry);
+    await withHooks(directory, addr, async ({ onRequest }, exits) => {
+      assert.equal(exits().length, 0);
+      register({});
+      const body = Object.freeze({ model: "claude/opus", messages: Object.freeze([]) });
+      const ctx = { options: { excludePlans: ["team"] } };
+      assert.equal(onRequest(body, ctx), undefined);
+      assert.equal(onRequest(body, ctx), undefined);
+      assert.equal(exits().length, 0);
+      await waitFor(() => existsSync(state));
+      assert.equal(exits().length, 1);
+      assert.deepEqual(readJsonFile(providers).providers[0].accountModels, { bob: ["opus"] });
+      assert.deepEqual(body, { model: "claude/opus", messages: [] });
+      assert.equal(gateway.requests.length, 2);
+    });
+  }));
+
+test("a first sign-in starts the guard from the XDG registration without a request", () =>
+  localGateway(async ({ directory, addr, registry, gateway }) => {
+    rmSync(registry);
+    await withHooks(directory, addr, async ({ onSignIn }, exits) => {
+      const config = join(directory, "magpie");
+      mkdirSync(config);
+      writeJsonAtomic(join(config, "plugins.json"), { plugins: [{ spec: pluginDir }] });
+      assert.equal(onSignIn({ state: "ending" }, {}), undefined);
+      assert.equal(exits().length, 0);
+      await waitFor(() => existsSync(join(config, "providers.json")));
+      assert.equal(gateway.requests.length, 2);
+    });
+  }));
+
+test("host import polls, requests pass through, sign-in refreshes and exit restores on removal", () =>
+  localGateway(({ directory, addr, registry, gateway, providers, state }) =>
+    withHooks(directory, addr, async ({ onRequest, onSignIn }, exits) => {
+      await waitFor(() => existsSync(state));
+      assert.equal(exits().length, 1);
+      const body = Object.freeze({ model: "claude/opus" });
+      for (let i = 0; i < 10; i++) assert.equal(onRequest(body, {}), undefined);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(gateway.requests.length, 2);
+      gateway.accounts = [{ ...alice, plan: "max" }];
+      assert.equal(onSignIn({ state: "ending" }, {}), undefined);
+      await waitFor(() => !existsSync(state));
+      assert.equal(gateway.requests.length, 4);
+      gateway.accounts = [alice];
+      assert.equal(onSignIn({ state: "signed-out" }, {}), undefined);
+      await waitFor(() => existsSync(state));
+      writeJsonAtomic(registry, { plugins: [] });
+      exits()[0]();
+      assert.equal(exits().length, 0);
+      assert.equal(existsSync(state), false);
+      assert.deepEqual(readJsonFile(providers).providers, [{ id: "claude" }]);
+    })));
+
+test("sign-ins during a blocked poll queue a single follow-up and stop cancels pending work", () =>
+  localGateway(({ directory, addr, gateway, providers, registry, state }) =>
+    withHooks(directory, undefined, async ({ createHooks }, exits) => {
+      gateway.accounts = [alice];
+      gateway.hold = [];
+      const hooks = createHooks({ directory, addr });
+      await waitFor(() => gateway.hold.length === 2);
+      gateway.accounts = [bob];
+      for (let i = 0; i < 3; i++) assert.equal(hooks.onSignIn({}, {}), undefined);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(gateway.requests.length, 2);
+      writeJsonAtomic(registry, { plugins: [{ spec: pluginDir, options: { excludePlans: ["team"] } }] });
+      const replies = gateway.hold;
+      delete gateway.hold;
+      for (const reply of replies) reply();
+      await waitFor(() => existsSync(state));
+      assert.deepEqual(readJsonFile(providers).providers[0].accountModels, { bob: ["opus"] });
+      assert.equal(gateway.requests.length, 4);
+      hooks.onSignIn({}, {});
+      writeJsonAtomic(registry, { plugins: [{ spec: pluginDir, off: true }] });
+      hooks.stop();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(exits().length, 0);
+      assert.equal(existsSync(state), false);
+    })));
 
 test("only explicit loopback addresses, localhost, and the local listener wildcard are accepted", () => {
   assert.equal(parseLoopbackBaseUrl().origin, "http://127.0.0.1:3425");
@@ -171,8 +298,7 @@ test("host starts immediately, avoids overlapping polls, reschedules and restore
       assert.deepEqual(ClaudeFableGuard({ directory }), {});
       onExit = process.listeners("exit").find((listener) => !oldListeners.includes(listener));
       await timers[0].run();
-      for (let i = 0; i < 100 && !existsSync(state); i++) await delay(10);
-      assert.equal(existsSync(state), true);
+      await waitFor(() => existsSync(state));
       assert.equal(gateway.requests.length, 2);
       assert.equal(timers[0].cleared, true);
       assert.equal(timers[1].unreferenced, true);
