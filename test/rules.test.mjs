@@ -187,3 +187,16 @@ test("account keys with special object names are ordinary data", () => {
   assert.deepEqual(Object.keys(result.state.managed), ["__proto__", "constructor", "tostring"]);
   assert.equal(again(result, { enabled: false }).summary.restored, 3);
 });
+
+test("both guides cover GitHub installation, routing composition and offline lifecycle", () => {
+  for (const path of ["README.md", "README.zh-CN.md"]) {
+    const guide = readFileSync(new URL("../" + path, import.meta.url), "utf8");
+    for (const phrase of [
+      "magpie plugin add github:kogekiplay/magpie-claude-fable-guard",
+      "reserve", "ceiling", "moejs", "onAccount", "Bun", "magpie plugin off",
+      "magpie plugin rm", "plugin.mjs restore", "60",
+    ]) assert.ok(guide.includes(phrase), path + " should cover " + phrase);
+    assert.match(guide, /on exit|退出时/);
+    assert.match(guide, /offline|离线/);
+  }
+});

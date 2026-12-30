@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import {
-  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync,
+  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync,
   symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  fileFingerprint, readJsonFile, readPluginRegistration, readState, reconcileOnce,
+  fileFingerprint, publishChanges, readJsonFile, readPluginRegistration, readState, reconcileOnce,
   restoreIfDisabled, writeJsonAtomic, writeState,
 } from "../lib/store.mjs";
 
@@ -176,27 +176,81 @@ scenario("yielding to a manual list leaves the providers file byte-for-byte unto
     const result = await sync();
     assert.equal(result.summary.yielded, 1);
     assert.equal(fileFingerprint(providers), before);
-    assert.equal(existsSync(state), false);
+    assert.deepEqual(readState(state).yielded, ["account"]);
     assert.equal((await sync()).summary.skippedManual, 1);
+    delete doc.providers[0].accountModels.account;
+    writeJsonAtomic(providers, doc);
+    assert.equal((await sync()).summary.skippedManual, 1);
+    assert.deepEqual(readJsonFile(providers), doc);
+    await sync({ forceRestore: true });
+    assert.equal(existsSync(state), false);
   });
 
-scenario("concurrent provider, registry and state edits abort publication and permit retry",
+scenario("All models persists through fresh reconciles and resets on disable or provider switch",
+  async ({ providers, state, registry, sync, input }) => {
+    for (const cleared of [[], undefined]) {
+      await sync();
+      const doc = readJsonFile(providers);
+      if (cleared) doc.providers[0].accountModels.account = cleared;
+      else delete doc.providers[0].accountModels.account;
+      writeJsonAtomic(providers, doc);
+      const before = fileFingerprint(providers);
+      assert.equal((await sync()).summary.yielded, 1);
+      assert.deepEqual(readState(state).yielded, ["account"]);
+      const restarted = await reconcileOnce({
+        ...input, fetcher: async () => ({ ...snapshot, exposedModels: ["opus", "fable", "haiku"] }),
+      });
+      assert.equal(restarted.changed, false);
+      assert.equal(fileFingerprint(providers), before);
+      writeJsonAtomic(registry, { plugins: [] });
+      assert.equal(restoreIfDisabled(input).changed, true);
+      assert.equal(existsSync(state), false);
+      writeJsonAtomic(registry, enabled);
+    }
+    writeState(state, { provider: "claude", managed: {}, yielded: ["account"] });
+    const switched = await sync({ initialOptions: { provider: "other" } });
+    assert.equal(switched.summary.adopted, 1);
+    assert.deepEqual(readState(state).yielded, []);
+  });
+
+scenario("lock-time replan merges GUI edits and applies registry changes made during HTTP",
+  async ({ providers, registry, state, sync }) => {
+    const result = await sync({ fetcher: async () => {
+      assert.equal(existsSync(state + ".lock"), false);
+      writeJsonAtomic(providers, { providers: [{ id: "claude", label: "edited" }], other: "gui" });
+      writeJsonAtomic(registry, { plugins: [{ spec: name, options: { excludeAccounts: ["extra"] } }] });
+      return { ...snapshot, accounts: [...snapshot.accounts, { user: "extra", plan: "max" }] };
+    } });
+    assert.equal(result.summary.adopted, 2);
+    assert.equal(readJsonFile(providers).other, "gui");
+    assert.equal(readJsonFile(providers).providers[0].label, "edited");
+    const manual = await sync({ fetcher: async () => {
+      const doc = readJsonFile(providers);
+      delete doc.providers[0].accountModels.account;
+      writeJsonAtomic(providers, doc);
+      return snapshot;
+    } });
+    assert.equal(manual.summary.yielded, 1);
+    assert.deepEqual(readJsonFile(providers).providers[0].accountModels, { extra: ["opus"] });
+  });
+
+scenario("incompatible provider, disabled registration or a newer state require a fresh fetch",
   async ({ providers, registry, state, sync }) => {
     for (const [path, value] of [
-      [providers, { providers: [], other: "gui" }],
-      [registry, { ...enabled, concurrent: true }],
-      [state, { managed: {} }],
+      [registry, { plugins: [{ spec: name, options: { provider: "other" } }] }],
+      [registry, { plugins: [] }],
+      [state, { managed: {}, yielded: ["account"] }],
     ]) {
+      writeJsonAtomic(registry, enabled);
       const result = await sync({ fetcher: async () => {
         writeJsonAtomic(path, value);
         return snapshot;
       } });
       assert.deepEqual(result, { status: "retry" });
       assert.deepEqual(readJsonFile(path), value);
-      assert.equal(readJsonFile(providers).providers.length, 0);
+      assert.equal(existsSync(providers), false);
     }
-    assert.equal((await sync()).summary.adopted, 1);
-    assert.equal(readJsonFile(providers).other, "gui");
+    assert.equal((await sync()).summary.skippedManual, 1);
   });
 
 scenario("a competing commit or a late stale fetch cannot clobber a newer sync",
@@ -238,4 +292,160 @@ scenario("failed requests, malformed data and symlinks leave existing files inta
     symlinkSync(other, registry);
     assert.deepEqual(await sync(), { status: "unknown" });
     assert.deepEqual(readJsonFile(other), { providers: [], value: "private" });
+  });
+
+scenario("dead and expired lock owners are reclaimed, while recent live owners retain the lock",
+  async ({ providers, state, sync }) => {
+    const path = state + ".lock";
+    const live = { pid: process.pid, createdAt: Date.now() };
+    writeJsonAtomic(path, live);
+    assert.deepEqual(await sync(), { status: "retry" });
+    assert.deepEqual(readJsonFile(path), live);
+    assert.equal(existsSync(providers), false);
+    for (const owner of [
+      { pid: 2147483647, createdAt: Date.now() },
+      { pid: process.pid, createdAt: Date.now() - 61000 },
+    ]) {
+      writeJsonAtomic(path, owner);
+      let observed;
+      const result = await sync({ fetcher: async () => ({
+        get accounts() {
+          observed = readJsonFile(path);
+          return snapshot.accounts;
+        },
+        exposedModels: snapshot.exposedModels,
+      }) });
+      assert.equal(result.summary.managed, 1);
+      assert.equal(observed.pid, process.pid);
+      assert.ok(Number.isFinite(observed.createdAt));
+      assert.equal(existsSync(path), false);
+    }
+  });
+
+scenario("synchronous exit retries transient contention and bounds persistent waits",
+  async ({ registry, state, input, sync }) => {
+    const path = state + ".lock";
+    await sync();
+    writeJsonAtomic(registry, { plugins: [] });
+    writeJsonAtomic(path, { pid: process.pid, createdAt: Date.now() });
+    let waits = 0;
+    const originalWait = Atomics.wait;
+    try {
+      Atomics.wait = (_buffer, _index, _value, timeout) => {
+        assert.ok(timeout > 0 && timeout <= 20);
+        waits++;
+      };
+      assert.deepEqual(restoreIfDisabled(input), { status: "retry" });
+      assert.equal(waits, 4);
+      assert.equal(existsSync(state), true);
+      Atomics.wait = () => rmSync(path);
+      assert.equal(restoreIfDisabled(input).summary.restored, 1);
+      assert.equal(existsSync(state), false);
+    } finally {
+      Atomics.wait = originalWait;
+    }
+  });
+
+scenario("a failed provider rename or a last-moment GUI conflict rolls back the ownership union",
+  ({ directory, providers, state }) => {
+    const item = { written: ["opus"], seen: ["opus", "fable"], updatedAt: "now" };
+    const previous = { managed: { old: item } };
+    const next = { managed: { added: item } };
+    const doc = { providers: [{ id: "claude", accountModels: { old: ["opus"] } }] };
+    writeJsonAtomic(providers, doc);
+    writeState(state, previous);
+    const lock = { held: () => true };
+    const plan = { providersDoc: { providers: [] }, state: next };
+    for (const conflict of [true, false]) {
+      let checks = 0;
+      const input = {
+        providersDoc: doc, providersPath: providers, providersVersion: fileFingerprint(providers),
+        state: previous, statePath: state, stateVersion: fileFingerprint(state),
+        configIsCurrent() {
+          if (++checks === 1) return true;
+          const union = readState(state);
+          assert.deepEqual(union.managed, { old: item, added: item });
+          assert.deepEqual(union.pending.previous, previous);
+          assert.deepEqual(union.pending.next, next);
+          assert.deepEqual(readJsonFile(providers), doc);
+          if (conflict) {
+            writeJsonAtomic(providers, { ...doc, label: "manual" });
+            return false;
+          }
+          // Simulate a failed rename by removing the staged file.
+          const staged = readdirSync(directory).find((path) => path.startsWith("providers.json.tmp-"));
+          rmSync(join(directory, staged));
+          return true;
+        },
+      };
+      if (conflict) {
+        assert.equal(publishChanges(input, plan, lock), false);
+        assert.equal(readJsonFile(providers).label, "manual");
+        writeJsonAtomic(providers, doc);
+      } else {
+        assert.throws(() => publishChanges(input, plan, lock), { code: "ENOENT" });
+      }
+      assert.equal(checks, 2);
+      assert.deepEqual(readState(state), previous);
+      assert.equal(readdirSync(directory).some((path) => path.includes(".tmp-")), false);
+    }
+  });
+
+scenario("restart resolves interrupted restores on either side of the provider rename",
+  async ({ providers, state, sync }) => {
+    for (const published of [false, true]) {
+      await sync();
+      const previous = readState(state);
+      const next = { provider: "claude", managed: {}, yielded: [] };
+      const pending = { beforeVersion: fileFingerprint(providers), previous, next };
+      writeState(state, { ...previous, pending });
+      if (published) {
+        const temp = providers + ".new";
+        writeJsonAtomic(temp, { providers: [{ id: "claude" }] });
+        renameSync(temp, providers);
+      }
+      const result = await sync({ forceRestore: true });
+      assert.equal(result.summary.restored, published ? 0 : 1);
+      assert.equal(existsSync(state), false);
+      assert.deepEqual(readJsonFile(providers), { providers: [{ id: "claude" }] });
+    }
+  });
+
+scenario("large signed JSON integers survive sync and restore as raw tokens, including nested fields",
+  async ({ providers, sync }) => {
+    const escaped = 'keep "9007199254740993" and \\12345678901234567890';
+    const raw = '{"providers":[{"id":"other","quota":9007199254740993},'
+      + '{"id":"claude","limit":-9223372036854775808}],'
+      + '"nested":[18446744073709551615,"18446744073709551615",9007199254740991,1.35e2],'
+      + '"9007199254740993":' + JSON.stringify(escaped) + '}';
+    writeFileSync(providers, raw);
+    for (const forceRestore of [false, true]) {
+      assert.equal((await sync({ forceRestore })).changed, true);
+      const source = readFileSync(providers, "utf8");
+      assert.match(source, /"quota": 9007199254740993\b/);
+      assert.match(source, /"limit": -9223372036854775808\b/);
+      assert.match(source, /\[\s*18446744073709551615,\s*"18446744073709551615"/);
+      const doc = JSON.parse(source);
+      assert.equal(doc["9007199254740993"], escaped);
+      assert.equal(doc.nested[2], Number.MAX_SAFE_INTEGER);
+      assert.equal(doc.nested[3], 135);
+    }
+  });
+
+scenario("a GUI write during planning wins the final fingerprint check and is merged on retry",
+  async ({ providers, state, sync }) => {
+    const edited = { providers: [{ id: "claude", userSetting: "gui" }] };
+    const result = await sync({ fetcher: async () => ({
+      get accounts() {
+        assert.equal(existsSync(state + ".lock"), true);
+        writeJsonAtomic(providers, edited);
+        return snapshot.accounts;
+      },
+      exposedModels: snapshot.exposedModels,
+    }) });
+    assert.deepEqual(result, { status: "retry" });
+    assert.deepEqual(readJsonFile(providers), edited);
+    assert.equal(existsSync(state), false);
+    assert.equal((await sync()).summary.adopted, 1);
+    assert.equal(readJsonFile(providers).providers[0].userSetting, "gui");
   });

@@ -4,9 +4,18 @@
 
 让 Magpie 自动对 Claude Pro 账号排除 Fable 模型。默认情况下，Max 和 Team 账号继续沿用原有路由。插件在下次轮询时同步新模型和新账号，Magpie 继续按现有路由策略选择符合条件的账号。
 
-## 本地安装
+插件可以和 Magpie 的 `reserve`、`ceiling` 路由策略一起使用。它先为各账号限定可用模型，Magpie 再按策略选择符合条件的账号。`moejs` 中间件的 `onAccount` 钩子只提供不透明的账号引用，缺少用户名和套餐字段。Bun 插件从本机额度接口读取这些字段，维护 Magpie 原生的账号模型列表。
 
-适用于 POSIX 系统。Magpie 需要支持 Bun 插件宿主、按账号设置模型列表及本机额度和模型接口。插件运行时零外部依赖。在仓库根目录执行以下命令。
+## 安装
+
+适用于 POSIX 系统。Magpie 需要支持 Bun 插件宿主、按账号设置模型列表及本机额度和模型接口。插件运行时零外部依赖。从 GitHub 安装时执行以下命令。
+
+```sh
+magpie plugin add github:kogekiplay/magpie-claude-fable-guard
+magpie plugin list
+```
+
+本地安装时，在仓库根目录执行以下命令。
 
 ```sh
 magpie plugin add "$PWD"
@@ -18,7 +27,7 @@ magpie plugin list
 
 ## 选项
 
-下面的命令限制 Pro 套餐和一个额外账号，并为指定的 Pro 账号设置例外。
+下面的本地安装示例限制 Pro 套餐和一个额外账号，并为指定的 Pro 账号设置例外。通过 GitHub 安装时，将 Magpie 命令中的 `"$PWD"` 替换为 `magpie plugin list` 显示的插件名。
 
 ```sh
 magpie plugin options "$PWD" '{"excludePlans":["pro"],"excludeAccounts":["limited@example.test"],"allowAccounts":["exception@example.test"]}'
@@ -40,7 +49,11 @@ magpie plugin options "$PWD" '{"excludePlans":["pro"],"excludeAccounts":["limite
 
 插件将允许的模型 ID 写入 Magpie 的 `providers.json` 中的 `accountModels`，将完整模型列表写入 `accountModelsSeen`。Magpie 会自动重新加载配置。额度接口暂时漏掉某个账号时，插件保留该账号的列表。模型目录为空、全部匹配或全部未匹配时，插件暂停更新。
 
-同目录的私有文件 `claude-fable-guard.state.json` 记录供应商、账号标识、模型列表和更新时间。插件只接管缺失或为空的列表。手动修改受管账号的模型选择后，除非修改结果恰好等于新目标，否则插件会交还管理权。套餐升级或添加豁免时，插件会清除受管限制。停用或移除插件时，只清除与记录一致的模型选择。全部账号解除管理后，状态文件会自动删除。
+同目录的私有文件 `claude-fable-guard.state.json` 记录供应商、账号标识、模型列表和更新时间。插件只接管缺失或为空的列表。手动修改受管账号的模型选择或选择**全部模型**后，除非选择结果恰好等于新目标，否则插件会交还管理权。后续轮询和宿主重启都会保留这项决定，直到停用、移除、手动恢复或更换供应商。套餐升级或添加豁免时，插件会清除受管限制。
+
+## 停用、移除和恢复
+
+使用 `magpie plugin off "$PWD"` 停用插件，或用 `magpie plugin rm "$PWD"` 移除插件。运行中的 Bun 宿主会在下一次轮询和退出时检查注册信息，自动恢复仍与上次写入一致的模型选择。若宿主之前已经停止或在清理前退出，请在停用或移除后从仓库目录执行 `restore` 离线恢复。插件启用后的下一轮轮询可以再次应用限制。
 
 在仓库根目录使用 Node.js 20+ 或 Bun 预览、同步和恢复。将 `config` 设为 Magpie 配置目录。CLI 默认使用当前目录。
 
@@ -53,9 +66,9 @@ magpie plugin off "$PWD"
 node plugin.mjs restore --dir "$config"
 ```
 
-`status` 和 `sync --dry-run` 只读预览并输出汇总计数，都支持 `--addr`。缺少 `plugins.json` 或读取失败时返回 `unknown`。检测到并发修改时返回 `retry`，宿主会在下一轮重试。如果 Magpie 在清理前已退出，移除插件后仍可用 `restore` 离线恢复。手动恢复前先停用插件，以免下轮轮询再次应用限制。
+`status` 和 `sync --dry-run` 只读预览并输出汇总计数，都支持 `--addr`。缺少 `plugins.json` 或读取失败时返回 `unknown`。插件会合并网关请求期间在 GUI 中所做的修改。提交时检测到冲突会返回 `retry`，宿主在下一轮重试。
 
-宿主和 CLI 通过配置目录中的 `claude-fable-guard.state.json.lock` 协调写入。写入期间强制结束进程可能留下该文件。若中断后持续返回 `retry`，请先停止宿主和所有 CLI 同步操作，移除残留的锁文件，再用 `status` 预览变更。
+宿主和 CLI 通过配置目录中的 `claude-fable-guard.state.json.lock` 协调写入。锁的持有进程已经退出或锁已超过 60 秒时，插件会自动回收锁。新配置写入成功前，插件会同时保留变更前后的账号管理记录。
 
 ## 测试
 
