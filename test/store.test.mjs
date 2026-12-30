@@ -497,28 +497,57 @@ scenario("an ambiguous journal recovers each matching selection and only non-con
     assert.equal(fileFingerprint(providers), version);
     assert.deepEqual(readState(state), {
       provider: "claude", managed: { kept: old, switched: updated, added: updated, same: old },
-      yielded: ["old-exempt", "new-exempt"],
+      yielded: ["old-exempt", "new-exempt", "manual"],
     });
     assert.equal((await sync({ forceRestore: true })).summary.restored, 4);
     assert.deepEqual(readJsonFile(providers).providers[0].accountModels, { manual: ["custom"] });
   });
 
-scenario("an active fingerprint gate protects a stale lock and only a dead or expired gate is reclaimed",
+scenario("All models after an interrupted update stays unrestricted without blocking first-time adoption",
+  async ({ providers, state, sync }) => {
+    await sync();
+    const previous = readState(state);
+    const update = { written: ["opus", "haiku"], seen: ["opus", "haiku", "fable"], updatedAt: "new" };
+    const next = { provider: "claude", managed: { account: update, first: update } };
+    const pending = { beforeVersion: fileFingerprint(providers), afterVersion: "staged", previous, next };
+    writeState(state, { ...next, pending });
+
+    const doc = readJsonFile(providers);
+    delete doc.providers[0].accountModels.account;
+    writeJsonAtomic(providers, doc);
+    const guiVersion = fileFingerprint(providers);
+    for (let poll = 0; poll < 2; poll++) {
+      const result = await sync();
+      assert.equal(result.summary.skippedManual, 1);
+      assert.equal(result.summary.adopted, 0);
+      assert.equal(fileFingerprint(providers), guiVersion);
+      assert.deepEqual(readState(state), { provider: "claude", managed: {}, yielded: ["account"] });
+    }
+
+    const result = await sync({ fetcher: async () => ({
+      ...snapshot, accounts: [...snapshot.accounts, { user: "First", plan: "pro" }],
+    }) });
+    assert.equal(result.summary.adopted, 1);
+    assert.deepEqual(readJsonFile(providers).providers[0].accountModels, { first: ["opus"] });
+    assert.deepEqual(readState(state).yielded, ["account"]);
+  });
+
+scenario("a reclaim gate needs 60 seconds to expire even when its owner is dead",
   async ({ directory, providers, state, sync }) => {
     const lock = state + ".lock";
     const expired = { pid: process.pid, createdAt: Date.now() - 65000 };
-    for (const staleOwner of [expired, { pid: 2147483647, createdAt: Date.now() }]) {
+    for (const pid of [process.pid, 2147483647]) {
       writeJsonAtomic(lock, expired);
       const lockVersion = fileFingerprint(lock);
       const gate = lock + ".reclaim-" + lockVersion.replace(/[^a-zA-Z0-9_-]/g, "_");
-      writeJsonAtomic(gate, { pid: process.pid, createdAt: Date.now() });
+      writeJsonAtomic(gate, { pid, createdAt: Date.now() });
       const gateVersion = fileFingerprint(gate);
       const before = fileFingerprint(providers);
       assert.deepEqual(await sync(), { status: "retry" });
       assert.equal(fileFingerprint(lock), lockVersion);
       assert.equal(fileFingerprint(gate), gateVersion);
       assert.equal(fileFingerprint(providers), before);
-      writeJsonAtomic(gate, staleOwner);
+      writeJsonAtomic(gate, { pid, createdAt: expired.createdAt });
       const result = await sync();
       assert.equal(result.summary.managed, 1);
       assert.equal(existsSync(lock), false);
