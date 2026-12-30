@@ -14,6 +14,7 @@ export function createHooks({ directory, addr = process.env.MAGPIE_ADDR } = {}) 
   let scheduled;
 
   function start(initialOptions) {
+    if (!addr?.trim()) return;
     const configDir = directory ?? resolveConfigDirectory();
     if (existsSync(join(configDir, "plugins.json"))) {
       guard = startGuard({ directory: configDir, addr, initialOptions });
@@ -45,7 +46,7 @@ export function createHooks({ directory, addr = process.env.MAGPIE_ADDR } = {}) 
     guard = undefined;
   }
 
-  if (addr?.trim()) start();
+  start();
   return { onRequest, onSignIn, stop };
 }
 

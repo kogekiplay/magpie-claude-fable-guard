@@ -94,6 +94,22 @@ test("import without MAGPIE_ADDR is idle and config resolution follows cwd, XDG,
       assert.equal(resolveConfigDirectory(), join(homedir(), ".config", "magpie"));
     })));
 
+for (const hook of ["onRequest", "onSignIn"]) {
+  test(hook + " without MAGPIE_ADDR leaves the guard idle even with a registry", () =>
+    localGateway(async ({ directory, addr, registry, providers, state }) => {
+      // A stray start would restore this selection even without a reachable gateway.
+      await reconcileOnce({ directory, pluginDir, addr });
+      writeJsonAtomic(registry, { plugins: [] });
+      await withHooks(directory, undefined, async (hooks, exits) => {
+        assert.equal(hooks[hook]({}, {}), undefined);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(exits().length, 0);
+        assert.equal(existsSync(state), true);
+        assert.deepEqual(readJsonFile(providers).providers[0].accountModels, { alice: ["opus"] });
+      });
+    }));
+}
+
 test("missing registry prevents auto-start, first request starts once with initial options", () =>
   localGateway(async ({ directory, addr, registry, register, gateway, state, providers }) => {
     rmSync(registry);
